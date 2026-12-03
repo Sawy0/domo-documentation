@@ -420,6 +420,8 @@ def probe(cli, card_id):
         ds = sorted(find_dataset_ids(data)) if data else []
         print(f"  {st}  {path.format(id=card_id)}  top-level: {keys}  formulas found: {n}")
         print(f"       calculation ids on card: {len(calc)} {calc[:5]}   dataset ids: {ds[:3]}")
+        if data:
+            print(f"       names next to them: {dict(list(find_calc_names(data).items())[:5])}")
     probe_functions(cli)
 
 
@@ -580,6 +582,79 @@ def fn_to_row(fn, via, calc_id=""):
             "expression": pick(fn, EXPR_KEYS) or "", "scope": "resolved", "used_via": via}
 
 
+
+# --------------------------------------------------------------------------
+# Legacy-id route: card gives legacyId ("calculation_<uuid>") + a name.
+#   1) POST functions/search with that name  (read-only search)
+#   2) pick the result whose legacyId == the card's id
+#   3) GET functions/template/<numeric id> to read the full definition
+# --------------------------------------------------------------------------
+NAME_LIKE = ("name", "columnName", "column", "alias", "label", "title", "text")
+
+
+def find_calc_names(card_json):
+    """calc id -> set of names found next to it on the card."""
+    out = defaultdict(set)
+    for node in walk(card_json):
+        if not isinstance(node, dict):
+            continue
+        calcs = {str(v) for v in node.values()
+                 if isinstance(v, str) and CALC_RE.fullmatch(v)}
+        if not calcs:
+            continue
+        names = {str(node[k]).strip() for k in NAME_LIKE
+                 if isinstance(node.get(k), str) and node[k].strip()
+                 and not CALC_RE.fullmatch(node[k].strip())}
+        for c in calcs:
+            out[c] |= names
+    return out
+
+
+def _same(a, b):
+    return str(a).strip().lower() == str(b).strip().lower()
+
+
+def resolve_by_legacy(cli, calc, names, cache, search_cache):
+    """Return a formula row for legacy id `calc`, or None."""
+    if calc in cache:
+        return cache[calc]
+    row = None
+    for name in sorted(names):
+        if name not in search_cache:
+            res = []
+            for filters in ([], [{"field": "notStatus", "value": ["HIDDEN"]}]):
+                st, data = cli.search_functions(
+                    {"name": name, "filters": filters, "limit": 100, "offset": 0})
+                res = _items_from_search(data) if st == 200 else []
+                if res:
+                    break
+            search_cache[name] = res
+        match = None
+        for item in search_cache[name]:
+            if isinstance(item, dict) and (
+                    _same(item.get("legacyId", ""), calc) or
+                    any(_same(v, calc) for v in item.values() if isinstance(v, str))):
+                match = item
+                break
+        if not match:
+            continue
+        numeric = match.get("id")
+        expr, full = pick(match, EXPR_KEYS), match
+        if numeric is not None:                       # confirm via its numeric id
+            st, tpl = cli.get(TEMPLATE_ENDPOINT.format(id=numeric))
+            if st == 200 and isinstance(tpl, dict):
+                full = tpl
+                expr = pick(tpl, EXPR_KEYS) or expr
+        if expr:
+            row = {"id": str(numeric if numeric is not None else calc),
+                   "name": str(pick(full, NAME_KEYS) or name), "expression": expr,
+                   "scope": "legacyId=" + calc,
+                   "used_via": "resolved: search by name -> legacyId match -> template/<id>"}
+            break
+    cache[calc] = row
+    return row
+
+
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
@@ -649,6 +724,7 @@ def main():
     linked = functions_by_card(all_fns, set(card_pages))
     fn_index = index_functions(all_fns)
     ds_cache = {}
+    legacy_cache, search_cache = {}, {}
 
     # 3b) per-card definition route
     rows = []
@@ -665,7 +741,13 @@ def main():
             have_ids = {f["id"] for f in used}
             have_exprs = {f["expression"] for f in used}
             ds_ids = find_dataset_ids(data)
+            calc_names = find_calc_names(data)
             for calc in sorted(calc_ids - have_ids):
+                row = resolve_by_legacy(cli, calc, calc_names.get(calc, set()),
+                                        legacy_cache, search_cache)
+                if row:
+                    used.append(row)
+                    continue
                 fn = fn_index.get(calc)
                 if fn is None:                                # ask per dataset
                     for ds in ds_ids:
