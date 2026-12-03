@@ -57,6 +57,12 @@ APP_ENDPOINTS = [
 ]
 
 PAGE_CARD_ENDPOINTS = [
+    ("/api/content/v2/cards",
+     {"urns": "{id}", "parts": "metadata,properties,datasources,subscriptions,drillPath",
+      "includeFiltered": "true"}),
+    ("/api/content/v2/cards",
+     {"urn": "{id}", "parts": "metadata,properties,datasources,subscriptions,drillPath"}),
+    ("/api/content/v2/cards/{id}", {}),
     ("/api/content/v3/stacks/{id}/cards", {}),
     ("/api/content/v4/pages/layouts/{id}", {}),
 ]
