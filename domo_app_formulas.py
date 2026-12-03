@@ -5,8 +5,11 @@ that are actually USED on the cards of a Domo App Studio app.
 
 Safety
 ------
-* The HTTP client below exposes ONLY a get() method. There is no code path
-  that sends POST / PUT / PATCH / DELETE, so nothing in Domo can be changed.
+* The HTTP client exposes only get() and search_functions(). The latter sends
+  one POST, hard-locked to /api/query/v1/functions/search, which is a READ
+  (it lists beast modes, like the Beast Mode Manager page does). There is no
+  code path for PUT / PATCH / DELETE or any other POST, so nothing in Domo
+  can be changed.
 * The cookie is read from the DOMO_COOKIE env var or a hidden prompt. It is
   never printed, logged or written to disk.
 * The only files written are local CSV/JSON outputs in --out.
@@ -122,6 +125,29 @@ class ReadOnlyClient:
                 except ValueError:
                     data = None
             self._dump(path, params, r.status_code, data)
+            return r.status_code, data
+        return 0, None
+
+    def search_functions(self, body):
+        """The ONLY POST in this script: read-only beast mode search."""
+        path = "/api/query/v1/functions/search"
+        for attempt in range(4):
+            try:
+                r = self.s.post(self.base + path, json=body, timeout=60)
+            except requests.RequestException as e:
+                print(f"  ! network error on {path}: {e}", file=sys.stderr)
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if r.status_code in (429, 500, 502, 503, 504):
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            time.sleep(self.delay)
+            data = None
+            try:
+                data = r.json() if r.content else None
+            except ValueError:
+                pass
+            self._dump(path, body, r.status_code, data)
             return r.status_code, data
         return 0, None
 
@@ -389,6 +415,94 @@ def probe(cli, card_id):
             f"list[{len(data)}]" if isinstance(data, list) else None)
         n = len(find_formulas(data)) if data else 0
         print(f"  {st}  {path.format(id=card_id)}  top-level: {keys}  formulas found: {n}")
+    probe_functions(cli)
+
+
+
+# --------------------------------------------------------------------------
+# Beast Mode Manager route: every beast mode + the cards/datasets it is linked to
+# --------------------------------------------------------------------------
+def _items_from_search(data):
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for k in ("results", "templates", "functions", "items", "data", "beastModes"):
+            if isinstance(data.get(k), list):
+                return data[k]
+        for v in data.values():
+            if isinstance(v, list) and v and isinstance(v[0], dict):
+                return v
+    return []
+
+
+def fetch_all_functions(cli, page_size=200, max_pages=200):
+    """Pages through POST functions/search (read-only). Returns list of dicts."""
+    bodies = [
+        lambda off: {"name": "", "filters": [{"field": "notStatus", "value": ["HIDDEN"]}],
+                     "sort": {"field": "name", "ascending": True}, "limit": page_size, "offset": off},
+        lambda off: {"name": "", "filters": [], "limit": page_size, "offset": off},
+    ]
+    for make in bodies:
+        allitems, seen, off = [], set(), 0
+        ok = False
+        for _ in range(max_pages):
+            st, data = cli.search_functions(make(off))
+            if st != 200 or data is None:
+                break
+            ok = True
+            items = _items_from_search(data)
+            new = [i for i in items if isinstance(i, dict) and str(i.get("id")) not in seen]
+            if not new:
+                break
+            for i in new:
+                seen.add(str(i.get("id")))
+            allitems.extend(new)
+            if len(items) < page_size:
+                break
+            off += page_size
+        if ok and allitems:
+            return allitems
+    return []
+
+
+def card_ids_linked(fn):
+    """Card ids a beast mode is linked to (from its 'links' list)."""
+    ids = set()
+    for node in walk(fn.get("links", fn)):
+        if isinstance(node, dict):
+            res = node.get("resource", node)
+            t = str(res.get("type", "")).upper() if isinstance(res, dict) else ""
+            if t == "CARD" and isinstance(res, dict) and res.get("id") is not None:
+                ids.add(str(res["id"]))
+    return ids
+
+
+def functions_by_card(functions, wanted_card_ids):
+    out = defaultdict(list)
+    for fn in functions:
+        expr = pick(fn, EXPR_KEYS)
+        if not expr:
+            continue
+        for cid in card_ids_linked(fn) & wanted_card_ids:
+            out[cid].append({
+                "id": str(fn.get("id", "")), "name": str(pick(fn, NAME_KEYS) or ""),
+                "expression": expr,
+                "scope": "dataset-level" if any(
+                    str((l.get("resource", l) if isinstance(l, dict) else {}).get("type", "")).upper()
+                    in ("DATA_SOURCE", "DATASET") for l in fn.get("links", []) if isinstance(l, dict))
+                else "card-level",
+                "used_via": "Beast Mode Manager link to card"})
+    return out
+
+
+def probe_functions(cli):
+    print("\nProbing POST functions/search (read-only)...")
+    fns = fetch_all_functions(cli, page_size=5, max_pages=1)
+    print(f"  items returned: {len(fns)}")
+    if fns:
+        f = fns[0]
+        print(f"  first item keys: {list(f.keys())}")
+        print(f"  first item links (truncated): {json.dumps(f.get('links'))[:400]}")
 
 
 # --------------------------------------------------------------------------
@@ -453,22 +567,31 @@ def main():
             card_pages[c].append(p)
     print(f"Unique cards found: {len(card_pages)}")
 
-    # 3) per-card formulas
+    # 3a) Beast Mode Manager route (all beast modes, with the cards they are linked to)
+    print("Loading beast modes from the Beast Mode Manager search (read-only)...")
+    all_fns = fetch_all_functions(cli)
+    print(f"  beast modes loaded: {len(all_fns)}")
+    linked = functions_by_card(all_fns, set(card_pages))
+
+    # 3b) per-card definition route
     rows = []
     template_cache = {}
     for n, (cid, plist) in enumerate(card_pages.items(), 1):
         data = fetch_card(cli, cid)
-        if not data:
-            print(f"  [{n}/{len(card_pages)}] card {cid}: could not fetch definition", file=sys.stderr)
-            continue
-        title = guess_title(data, cid)
-        defined = find_formulas(data)
-        used, unused = used_formulas(data, defined)
-
-        if not args.no_resolve:
-            known_ids = {f["id"] for f in defined}
-            missing = referenced_numeric_ids(strip_formula_blocks(data)) - known_ids
-            used += resolve_templates(cli, sorted(missing), template_cache)
+        title = guess_title(data, cid) if data else ""
+        used, unused, defined = [], [], []
+        if data:
+            defined = find_formulas(data)
+            used, unused = used_formulas(data, defined)
+            if not args.no_resolve:
+                known_ids = {f["id"] for f in defined}
+                missing = referenced_numeric_ids(strip_formula_blocks(data)) - known_ids
+                used += resolve_templates(cli, sorted(missing), template_cache)
+        # merge in the Beast Mode Manager links (dedupe by id or name+expression)
+        have = {(f["id"] or f["name"], f["expression"]) for f in used}
+        for f in linked.get(cid, []):
+            if (f["id"] or f["name"], f["expression"]) not in have:
+                used.append(f)
 
         print(f"  [{n}/{len(card_pages)}] {cid} '{title}': {len(used)} used"
               f" / {len(defined)} defined")
