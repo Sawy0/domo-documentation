@@ -3,7 +3,7 @@
 Read-only Python script that lists the beast modes (formulas) actually used on every card of a Domo App Studio app.
 
 - Prompts for your Domo domain, session cookie (hidden) and app ID.
-- Uses GET requests plus one read-only POST (beast mode search); nothing in Domo is modified.
+- Flow: app → pages → cards → v2 card `functions` → beast mode search by id → expression. GET plus one read-only POST (beast mode search); nothing in Domo is modified.
 - Outputs `formulas_by_card.csv`, `formulas_by_card.json` and a deduplicated `glossary_unique.csv`.
 
 ```
