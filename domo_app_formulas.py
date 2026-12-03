@@ -65,6 +65,8 @@ CARD_ENDPOINTS = [
     ("/api/content/v1/cards",
      {"urns": "{id}", "parts": "metadata,properties,datasources,subscriptions,drillPath",
       "includeFiltered": "true"}),
+    ("/api/content/v1/cards",
+     {"urn": "{id}", "parts": "metadata,properties,datasources,subscriptions,drillPath"}),
     ("/api/content/v1/cards/{id}", {}),
 ]
 
@@ -414,7 +416,10 @@ def probe(cli, card_id):
         keys = list(data.keys())[:12] if isinstance(data, dict) else (
             f"list[{len(data)}]" if isinstance(data, list) else None)
         n = len(find_formulas(data)) if data else 0
+        calc = sorted(find_calc_ids(data)) if data else []
+        ds = sorted(find_dataset_ids(data)) if data else []
         print(f"  {st}  {path.format(id=card_id)}  top-level: {keys}  formulas found: {n}")
+        print(f"       calculation ids on card: {len(calc)} {calc[:5]}   dataset ids: {ds[:3]}")
     probe_functions(cli)
 
 
@@ -505,6 +510,76 @@ def probe_functions(cli):
         print(f"  first item links (truncated): {json.dumps(f.get('links'))[:400]}")
 
 
+
+# --------------------------------------------------------------------------
+# Calculation-id route: card JSON holds ids like "calculation_<uuid>";
+# resolve each id to its formula via beast mode records.
+# --------------------------------------------------------------------------
+CALC_RE = re.compile(r"calculation_[0-9A-Za-z-]{8,}")
+CALC_KEYS = ("calculation_id", "calculationId", "formulaId", "beastModeId")
+DATASET_KEYS = ("dataSourceId", "dataSetId", "datasetId", "datasourceId")
+
+
+def find_calc_ids(card_json):
+    """All calculation ids referenced anywhere in the card JSON."""
+    ids = set(CALC_RE.findall(json.dumps(card_json)))
+    for node in walk(card_json):
+        if isinstance(node, dict):
+            for k in CALC_KEYS:
+                v = node.get(k)
+                if isinstance(v, (str, int)) and str(v).strip():
+                    ids.add(str(v))
+    return ids
+
+
+def find_dataset_ids(card_json):
+    ids = set()
+    for node in walk(card_json):
+        if isinstance(node, dict):
+            for k in DATASET_KEYS:
+                v = node.get(k)
+                if isinstance(v, str) and v:
+                    ids.add(v)
+    return ids
+
+
+def index_functions(fns):
+    """Map every short scalar value (id, legacyId, ...) of each beast mode record to it."""
+    idx = {}
+    for fn in fns:
+        for node in walk(fn):
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    if k in EXPR_KEYS:
+                        continue
+                    if isinstance(v, (str, int)) and 4 <= len(str(v)) <= 80:
+                        idx.setdefault(str(v), fn)
+    return idx
+
+
+def fetch_functions_for_dataset(cli, ds_id, cache):
+    """Try a few filter spellings; keep whichever returns records (read-only POST search)."""
+    if ds_id in cache:
+        return cache[ds_id]
+    found = []
+    for field in ("dataset", "datasetId", "dataSourceId", "dataSource"):
+        body = {"name": "", "filters": [{"field": field, "value": [ds_id]}],
+                "limit": 200, "offset": 0}
+        st, data = cli.search_functions(body)
+        items = _items_from_search(data) if st == 200 else []
+        # only trust it if the dataset id actually appears in the records
+        if items and any(ds_id in json.dumps(i) for i in items):
+            found = items
+            break
+    cache[ds_id] = found
+    return found
+
+
+def fn_to_row(fn, via, calc_id=""):
+    return {"id": str(fn.get("id", calc_id)), "name": str(pick(fn, NAME_KEYS) or ""),
+            "expression": pick(fn, EXPR_KEYS) or "", "scope": "resolved", "used_via": via}
+
+
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
@@ -572,6 +647,8 @@ def main():
     all_fns = fetch_all_functions(cli)
     print(f"  beast modes loaded: {len(all_fns)}")
     linked = functions_by_card(all_fns, set(card_pages))
+    fn_index = index_functions(all_fns)
+    ds_cache = {}
 
     # 3b) per-card definition route
     rows = []
@@ -580,19 +657,44 @@ def main():
         data = fetch_card(cli, cid)
         title = guess_title(data, cid) if data else ""
         used, unused, defined = [], [], []
+        calc_ids = set()
         if data:
             defined = find_formulas(data)
-            used, unused = used_formulas(data, defined)
-            if not args.no_resolve:
-                known_ids = {f["id"] for f in defined}
-                missing = referenced_numeric_ids(strip_formula_blocks(data)) - known_ids
-                used += resolve_templates(cli, sorted(missing), template_cache)
+            used, unused = used_formulas(data, defined)       # formulas embedded in the card
+            calc_ids = find_calc_ids(strip_formula_blocks(data))
+            have_ids = {f["id"] for f in used}
+            have_exprs = {f["expression"] for f in used}
+            ds_ids = find_dataset_ids(data)
+            for calc in sorted(calc_ids - have_ids):
+                fn = fn_index.get(calc)
+                if fn is None:                                # ask per dataset
+                    for ds in ds_ids:
+                        extra = fetch_functions_for_dataset(cli, ds, ds_cache)
+                        if extra:
+                            fn_index.update({k: v for k, v in index_functions(extra).items()
+                                             if k not in fn_index})
+                    fn = fn_index.get(calc)
+                if fn is None and calc.isdigit() and not args.no_resolve:
+                    got = resolve_templates(cli, [calc], template_cache)
+                    if got:
+                        used += got
+                        continue
+                if fn is not None and pick(fn, EXPR_KEYS):
+                    if pick(fn, EXPR_KEYS) not in have_exprs:
+                        used.append(fn_to_row(fn, f"resolved from card reference {calc}", calc))
+                else:
+                    used.append({"id": calc, "name": "", "expression": "UNRESOLVED",
+                                 "scope": "", "used_via": "id found on card, formula not found"})
         # merge in the Beast Mode Manager links (dedupe by id or name+expression)
         have = {(f["id"] or f["name"], f["expression"]) for f in used}
         for f in linked.get(cid, []):
             if (f["id"] or f["name"], f["expression"]) not in have:
                 used.append(f)
-
+        if not data:
+            print(f"  [{n}/{len(card_pages)}] card {cid}: could not fetch definition", file=sys.stderr)
+        elif not calc_ids and not defined:
+            print(f"  card {cid}: no calculation ids or formulas found in card JSON "
+                  f"(use --dump-raw to inspect)", file=sys.stderr)
         print(f"  [{n}/{len(card_pages)}] {cid} '{title}': {len(used)} used"
               f" / {len(defined)} defined")
         for f in used:
