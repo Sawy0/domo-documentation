@@ -655,6 +655,93 @@ def resolve_by_legacy(cli, calc, names, cache, search_cache):
     return row
 
 
+
+# --------------------------------------------------------------------------
+# Dataset-first route: collect every dataset used by the app's cards, read each
+# dataset's info (GET), pull out the calculations (they carry a legacyId), and
+# match those legacy ids against the ones found on the cards.
+# --------------------------------------------------------------------------
+DATASET_ENDPOINTS = [
+    ("/api/data/v3/datasources/{id}", {"includeAllDetails": "true"}),
+    ("/api/data/v3/datasources/{id}", {}),
+    ("/api/data/v2/datasources/{id}", {}),
+    ("/api/query/v1/datasources/{id}/schema/indexed", {"includeHidden": "true"}),
+    ("/api/query/v1/datasources/{id}/schema", {}),
+]
+LEGACY_KEYS = ("legacyId", "legacy_id", "calculation_id", "calculationId")
+
+
+def extract_calc_records(obj):
+    """dicts that carry a calculation legacy id -> {legacy_id_lower: record}"""
+    out = {}
+    for node in walk(obj):
+        if not isinstance(node, dict):
+            continue
+        legacy = None
+        for k in LEGACY_KEYS + ("id",):
+            v = node.get(k)
+            if isinstance(v, str) and CALC_RE.fullmatch(v.strip()):
+                legacy = v.strip()
+                break
+        if legacy:
+            out.setdefault(legacy.lower(), node)
+    return out
+
+
+def load_dataset_calcs(cli, ds_id, verbose=True):
+    """Return {legacy_lower: record} for one dataset, trying each endpoint until one has calcs."""
+    for path, params in DATASET_ENDPOINTS:
+        st, data = cli.get(path.format(id=ds_id), fill(params, ds_id))
+        recs = extract_calc_records(data) if (st == 200 and data) else {}
+        if recs:
+            if verbose:
+                print(f"    dataset {ds_id}: {len(recs)} calculations via {path}")
+            return recs
+    # last resort: beast mode search filtered by dataset (read-only POST)
+    cache = {}
+    items = fetch_functions_for_dataset(cli, ds_id, cache)
+    recs = {}
+    for it in items:
+        recs.update(extract_calc_records(it))
+    if verbose:
+        print(f"    dataset {ds_id}: {len(recs)} calculations via functions/search"
+              if recs else f"    dataset {ds_id}: no calculations found")
+    return recs
+
+
+def row_from_record(cli, rec, legacy, template_cache):
+    """Build a formula row from a calculation record; read its template by numeric id if needed."""
+    expr = pick(rec, EXPR_KEYS)
+    full = rec
+    num = rec.get("id")
+    if (not expr) and is_id(num) or (num is not None and str(num).isdigit()):
+        if str(num) not in template_cache:
+            st, tpl = cli.get(TEMPLATE_ENDPOINT.format(id=num))
+            template_cache[str(num)] = tpl if st == 200 and isinstance(tpl, dict) else None
+        tpl = template_cache[str(num)]
+        if tpl:
+            full = tpl
+            expr = pick(tpl, EXPR_KEYS) or expr
+    if not expr:
+        return None
+    return {"id": str(num if num is not None else legacy),
+            "name": str(pick(full, NAME_KEYS) or pick(rec, NAME_KEYS) or ""),
+            "expression": expr, "scope": "legacyId=" + legacy,
+            "used_via": "matched card legacyId to dataset calculation"}
+
+
+def probe_dataset(cli, ds_id):
+    print(f"Probing dataset {ds_id} (read-only)\n")
+    for path, params in DATASET_ENDPOINTS:
+        st, data = cli.get(path.format(id=ds_id), fill(params, ds_id))
+        keys = list(data.keys())[:12] if isinstance(data, dict) else (
+            f"list[{len(data)}]" if isinstance(data, list) else None)
+        recs = extract_calc_records(data) if data else {}
+        print(f"  {st}  {path.format(id=ds_id)}  top-level: {keys}  calculations with legacyId: {len(recs)}")
+        for k in list(recs)[:3]:
+            print(f"       e.g. {k} -> keys {list(recs[k].keys())[:10]}")
+
+
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
@@ -663,6 +750,7 @@ def main():
     ap.add_argument("--instance", help="e.g. mycompany  (or mycompany.domo.com). Prompted if omitted")
     ap.add_argument("--app-id", help="App Studio app id (number in the app URL). Prompted if omitted")
     ap.add_argument("--page-ids", help="Comma-separated page/view ids; skips app discovery")
+    ap.add_argument("--probe-dataset", metavar="DATASET_ID", help="Test dataset endpoints for one dataset and exit")
     ap.add_argument("--probe", metavar="CARD_ID", help="Test card endpoints for one card and exit")
     ap.add_argument("--out", default="domo_formulas_out", help="Output folder (local)")
     ap.add_argument("--dump-raw", action="store_true", help="Save raw JSON responses locally for debugging")
@@ -685,7 +773,7 @@ def main():
     if not cookie.strip():
         sys.exit("No cookie provided.")
 
-    if not args.probe and not args.page_ids:
+    if not args.probe and not args.probe_dataset and not args.page_ids:
         app_id = (args.app_id or "").strip()
         if not app_id:
             app_id = input("App ID to document (number in the app URL): ").strip()
@@ -699,6 +787,9 @@ def main():
     cli = ReadOnlyClient(instance, cookie, args.delay,
                          dump_dir=(out_dir / "raw") if args.dump_raw else None)
 
+    if args.probe_dataset:
+        probe_dataset(cli, args.probe_dataset)
+        return
     if args.probe:
         probe(cli, args.probe)
         return
@@ -726,11 +817,24 @@ def main():
     ds_cache = {}
     legacy_cache, search_cache = {}, {}
 
-    # 3b) per-card definition route
-    rows = []
+    # 3b) fetch every card once, then read every dataset the cards use
+    print("Fetching card definitions...")
+    card_data = {cid: fetch_card(cli, cid) for cid in card_pages}
+    all_ds = set()
+    for d in card_data.values():
+        if d:
+            all_ds |= find_dataset_ids(d)
+    print(f"Datasets used by the app: {len(all_ds)}")
     template_cache = {}
+    legacy_index = {}
+    for ds in sorted(all_ds):
+        legacy_index.update(load_dataset_calcs(cli, ds))
+    print(f"  calculations found across datasets: {len(legacy_index)}")
+
+    # 3c) per-card resolution
+    rows = []
     for n, (cid, plist) in enumerate(card_pages.items(), 1):
-        data = fetch_card(cli, cid)
+        data = card_data.get(cid)
         title = guess_title(data, cid) if data else ""
         used, unused, defined = [], [], []
         calc_ids = set()
@@ -743,6 +847,12 @@ def main():
             ds_ids = find_dataset_ids(data)
             calc_names = find_calc_names(data)
             for calc in sorted(calc_ids - have_ids):
+                rec = legacy_index.get(calc.lower())
+                if rec is not None:
+                    row = row_from_record(cli, rec, calc, template_cache)
+                    if row:
+                        used.append(row)
+                        continue
                 row = resolve_by_legacy(cli, calc, calc_names.get(calc, set()),
                                         legacy_cache, search_cache)
                 if row:
