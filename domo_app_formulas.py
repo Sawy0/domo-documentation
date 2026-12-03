@@ -427,6 +427,8 @@ def probe(cli, card_id):
         print(f"  {st}  {path.format(id=card_id)}  top-level: {keys}  formulas found: {n}")
         print(f"       calculation ids on card: {len(calc)} {calc[:5]}   dataset ids: {ds[:3]}")
         if data:
+            refs = find_function_refs(data)
+            print(f"       'functions' entries on card: {len(refs)} {json.dumps(refs[:2], default=str)[:300]}")
             print(f"       names next to them: {dict(list(find_calc_names(data).items())[:5])}")
     probe_functions(cli)
 
@@ -748,6 +750,59 @@ def probe_dataset(cli, ds_id):
             print(f"       e.g. {k} -> keys {list(recs[k].keys())[:10]}")
 
 
+
+# --------------------------------------------------------------------------
+# v2 card route: the card JSON has a "functions" parameter listing the beast
+# modes the card uses (by id). Read each one with GET functions/template/<id>.
+# --------------------------------------------------------------------------
+def find_function_refs(card_json):
+    """Entries of every 'functions' key on the card: dicts or bare ids."""
+    refs, seen = [], set()
+    for node in walk(card_json):
+        if isinstance(node, dict):
+            v = node.get("functions")
+            if isinstance(v, dict):
+                items = []
+                for k, val in v.items():
+                    if isinstance(val, dict):
+                        val = dict(val)
+                        val.setdefault("id", k)
+                        items.append(val)
+                    else:
+                        items.append(k)
+            elif isinstance(v, list):
+                items = v
+            else:
+                continue
+            for it in items:
+                key = json.dumps(it, sort_keys=True, default=str)
+                if key not in seen and isinstance(it, (dict, str, int)):
+                    seen.add(key)
+                    refs.append(it)
+    return refs
+
+
+def row_from_function_ref(cli, ref, template_cache):
+    if isinstance(ref, dict):
+        rec = ref
+    elif str(ref).isdigit():
+        rec = {"id": ref}
+    else:
+        rec = {"legacyId": str(ref)} if CALC_RE.fullmatch(str(ref)) else {}
+    legacy = ""
+    for k in LEGACY_KEYS:
+        if isinstance(rec.get(k), str):
+            legacy = rec[k]
+            break
+    if not rec or (not pick(rec, EXPR_KEYS) and not str(rec.get("id", "")).isdigit()):
+        return None
+    row = row_from_record(cli, rec, legacy or str(rec.get("id", "")), template_cache)
+    if row:
+        row["used_via"] = "card 'functions' parameter -> functions/template/<id>"
+        row["legacy"] = legacy
+    return row
+
+
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
@@ -848,7 +903,12 @@ def main():
             defined = find_formulas(data)
             used, unused = used_formulas(data, defined)       # formulas embedded in the card
             calc_ids = find_calc_ids(strip_formula_blocks(data))
-            have_ids = {f["id"] for f in used}
+            for ref in find_function_refs(data):               # v2 'functions' parameter
+                frow = row_from_function_ref(cli, ref, template_cache)
+                if frow and frow["id"] not in {f["id"] for f in used}:
+                    used.append(frow)
+            have_ids = {f["id"] for f in used} | {f.get("legacy", "") for f in used}
+            have_ids |= {f.get("scope", "").replace("legacyId=", "") for f in used}
             have_exprs = {f["expression"] for f in used}
             ds_ids = find_dataset_ids(data)
             calc_names = find_calc_names(data)
